@@ -95,7 +95,7 @@ usercleanup backup <username> --dry-run   # only show what would be saved
 # Print the commands to remove a user. Requires a backup (the newest one is
 # used unless --backup is given). System and service users are refused.
 usercleanup plan <username>
-usercleanup plan <username> -o remove-<username>.sh   # write to a file
+usercleanup plan <username> -o remove-<username>.sh   # write to a new file (never overwrites)
 sh remove-<username>.sh                                 # after reviewing it
 
 # Interactive interface: browse users and their areas (tabs: sites, PHP,

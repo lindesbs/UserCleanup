@@ -434,10 +434,6 @@ unless --backup is given. System and service users are refused.`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			user, inv := loadUser(args[0])
-			if reason := isProtected(user); reason != "" {
-				fail("Refusing to generate delete commands: %s", reason)
-			}
-
 			script, _, err := planForUser(user, inv, planBackup)
 			if err != nil {
 				fail("%v", err)
@@ -447,7 +443,16 @@ unless --backup is given. System and service users are refused.`,
 				fmt.Print(script)
 				return
 			}
-			if err := os.WriteFile(planOutput, []byte(script), 0600); err != nil {
+			// Never write into an existing file: its owner could change the
+			// script between review and run
+			f, err := os.OpenFile(planOutput, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err == nil {
+				_, err = f.WriteString(script)
+				if cerr := f.Close(); err == nil {
+					err = cerr
+				}
+			}
+			if err != nil {
 				fail("Error writing %s: %v", planOutput, err)
 			}
 			fmt.Printf("Commands written to %s. Review them, then run: sudo sh %s\n", planOutput, planOutput)

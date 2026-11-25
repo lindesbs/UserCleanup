@@ -188,7 +188,12 @@ func buildDeletePlan(user *User, inv *Inventory, archivePath string, manifest *M
 	}
 
 	var b strings.Builder
-	line := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
+	// Text from the user (file names, ~/.my.cnf, database names) can hold
+	// line breaks that would turn a comment into a command run as root
+	breaks := strings.NewReplacer("\n", `\n`, "\r", `\r`)
+	line := func(format string, args ...any) {
+		b.WriteString(breaks.Replace(fmt.Sprintf(format, args...)) + "\n")
+	}
 	u := shellQuote(user.Username)
 	hostname, _ := os.Hostname()
 	step := 0

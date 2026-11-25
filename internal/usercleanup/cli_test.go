@@ -255,3 +255,16 @@ func readArchive(t *testing.T, path string) map[string]*tar.Header {
 		entries[h.Name] = h
 	}
 }
+
+func TestPlanCommentsCannotInjectCommands(t *testing.T) {
+	setupFS(t)
+	users, _ := readPasswdFile(true)
+	manifest := &Manifest{Username: "webmaster", Skipped: []string{"/home/webmaster/f\nid\r(unsupported type p)"}}
+	script, err := buildDeletePlan(users["webmaster"], collectInventory(users), "/b/webmaster-20261018-090000.tar.gz", manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(script, "\nid") || !strings.Contains(script, `f\nid\r(unsupported`) {
+		t.Errorf("line break in a comment must stay escaped:\n%s", script)
+	}
+}
