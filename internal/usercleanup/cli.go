@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
@@ -34,6 +35,22 @@ var (
 	planOutput  string
 	planBackup  string
 )
+
+// userNotFound fails with a hint if the account comes from a directory
+// service, where userdel cannot remove it
+func userNotFound(username string) {
+	if remoteAccount(username) {
+		fail("User %s is not in %s but known to the system (LDAP, SSSD, NIS or winbind?); remove it in the directory service", username, passwdFile)
+	}
+	fail("User %s not found", username)
+}
+
+// printPanels warns that a hosting panel manages the server
+func printPanels(w io.Writer, panels []string) {
+	if len(panels) > 0 {
+		color.New(color.FgRed, color.Bold).Fprintf(w, "%s manages this server: remove users in the panel, not by hand\n\n", strings.Join(panels, ", "))
+	}
+}
 
 // lines returns "file:line-end" for display
 func lines(file string, line, endLine int) string {
@@ -162,6 +179,39 @@ func printUserInfo(w io.Writer, user *User, all UserData, f listFilter) {
 			fmt.Fprintf(w, "  - %s\n", dir)
 		}
 	}
+	if len(data.Mounts) > 0 {
+		color.New(color.FgYellow).Fprintf(w, "Mount points in the user's directories: %s\n", strings.Join(data.Mounts, ", "))
+	}
+	if len(data.TmpFiles) > 0 {
+		fmt.Fprintln(w, "Temporary files:")
+		for _, path := range data.TmpFiles {
+			fmt.Fprintf(w, "  - %s\n", path)
+		}
+	}
+	if len(data.SSHKeys) > 0 {
+		color.New(color.FgYellow).Fprintln(w, "SSH keys that also open other accounts:")
+		for _, ref := range data.SSHKeys {
+			fmt.Fprintf(w, "  - %s:%d (%s)\n", ref.File, ref.Line, ref.Account)
+		}
+	}
+	if len(data.ACLs) > 0 {
+		fmt.Fprintln(w, "ACL entries:")
+		for _, acl := range data.ACLs {
+			fmt.Fprintf(w, "  - %s\n", acl.Path)
+		}
+	}
+	if len(data.EmptyGroups) > 0 {
+		fmt.Fprintf(w, "Groups only this user is in: %s\n", strings.Join(data.EmptyGroups, ", "))
+	}
+	if data.Samba {
+		fmt.Fprintln(w, "Samba: user in the Samba password database")
+	}
+	if len(data.Htpasswd) > 0 {
+		fmt.Fprintln(w, "Basic auth logins with this name:")
+		for _, ref := range data.Htpasswd {
+			fmt.Fprintf(w, "  - %s:%d\n", ref.File, ref.Line)
+		}
+	}
 	if len(data.Logrotate) > 0 {
 		fmt.Fprintln(w, "Logrotate:")
 		for _, entry := range data.Logrotate {
@@ -262,7 +312,7 @@ func loadUser(username string) (*User, *Inventory) {
 	}
 	user, found := users[username]
 	if !found {
-		fail("User %s not found", username)
+		userNotFound(username)
 	}
 	if err := findUserConfigs(map[string]*User{username: user}); err != nil {
 		fmt.Fprintf(os.Stderr, "Error finding user configurations: %v\n", err)
@@ -339,7 +389,7 @@ are left out unless a username is given. Areas:
 				users[name] = user
 			}
 			if len(args) == 1 && len(users) == 0 {
-				fail("User %s not found", args[0])
+				userNotFound(args[0])
 			}
 			if filter.needsConfigs() {
 				if err := findUserConfigs(users); err != nil {
@@ -370,7 +420,8 @@ are left out unless a username is given. Areas:
 					Users        []userJSON `json:"users"`
 					UnownedSites *[]*Site   `json:"unowned_sites,omitempty"`
 					Findings     *[]Finding `json:"findings,omitempty"`
-				}{Users: []userJSON{}}
+					Panels       []string   `json:"panels,omitempty"`
+				}{Users: []userJSON{}, Panels: inv.Panels}
 				if showUnowned {
 					out.UnownedSites = &unowned
 				}
@@ -389,6 +440,7 @@ are left out unless a username is given. Areas:
 				return
 			}
 
+			printPanels(os.Stdout, inv.Panels)
 			if filter.has("users") {
 				fmt.Printf("Found %d users\n\n", len(shown))
 			}
@@ -470,6 +522,85 @@ unless --backup is given. System and service users are refused.`,
 	planCmd.Flags().StringVarP(&planOutput, "output", "o", "", "Write the commands to this file instead of stdout")
 	planCmd.Flags().StringVar(&planBackup, "backup", "", "Backup archive to reference (default: newest of the user)")
 
+	var checkCmd = &cobra.Command{
+		Use:   "check",
+		Short: "Print orphaned or broken entries; exit status 1 if there are any",
+		Long: `Prints the orphaned or broken entries (like "list --only findings") and
+exits with status 1 if there are any, 0 if not. For cron mails and
+monitoring (Icinga, Nagios).`,
+		Args: cobra.NoArgs,
+		Run: func(cmd *cobra.Command, args []string) {
+			all, err := readPasswdFile(true)
+			if err != nil {
+				fail("Error reading passwd file: %v", err)
+			}
+			inv := collectInventory(all)
+			if jsonOutput {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				if err := enc.Encode(append([]Finding{}, inv.Findings...)); err != nil {
+					fail("Error writing JSON: %v", err)
+				}
+			} else {
+				printFindings(os.Stdout, inv.Findings)
+			}
+			if len(inv.Findings) > 0 {
+				os.Exit(1)
+			}
+		},
+	}
+
+	var activityCmd = &cobra.Command{
+		Use:   "activity [username]",
+		Short: "Show whether sites are still in use: DNS, last access log write, certificate",
+		Long: `Shows for each site (of the user, or all) whether its names still point to
+this server, when its access log was last written and when its TLS
+certificate expires. Behind NAT or a CDN the names point to other
+addresses although the site is served here.`,
+		Args: cobra.MaximumNArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			all, err := readPasswdFile(true)
+			if err != nil {
+				fail("Error reading passwd file: %v", err)
+			}
+			if len(args) == 1 && all[args[0]] == nil {
+				userNotFound(args[0])
+			}
+			skipMySQL = true
+			inv := collectInventory(all)
+			sites := inv.Sites
+			if len(args) == 1 {
+				sites = inv.For(args[0]).Sites
+			}
+			printActivity(os.Stdout, sites, time.Now())
+		},
+	}
+
+	var reportCmd = &cobra.Command{
+		Use:   "report <username>",
+		Short: "Write a Markdown report of a user, its backup and the removal commands",
+		Long: `Writes a Markdown report with the account, everything that belongs to it,
+the backup with its checksums and the generated commands, e.g. as a record
+of the removal for customers or data protection. Nothing is deleted.`,
+		Args: cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			user, inv := loadUser(args[0])
+			report := buildReport(user, inv, planBackup)
+			if planOutput == "" {
+				fmt.Print(report)
+				return
+			}
+			if err := os.WriteFile(planOutput, []byte(report), 0600); err != nil {
+				fail("Error writing %s: %v", planOutput, err)
+			}
+			fmt.Printf("Report written to %s\n", planOutput)
+		},
+	}
+	checkCmd.Flags().BoolVar(&jsonOutput, "json", false, "Print the findings as JSON")
+	reportCmd.Flags().StringVarP(&planOutput, "output", "o", "", "Write the report to this file instead of stdout")
+	reportCmd.Flags().StringVar(&planBackup, "backup", "", "Backup archive to reference (default: newest of the user)")
+
+	rootCmd.AddCommand(checkCmd, activityCmd, reportCmd)
 	rootCmd.AddCommand(listCmd)
 	rootCmd.AddCommand(backupCmd)
 	rootCmd.AddCommand(planCmd)

@@ -21,6 +21,8 @@ type Site struct {
 	User        string   `json:"user,omitempty"` // SuexecUserGroup / AssignUserID
 	Backends    []string `json:"backends,omitempty"`
 	Owners      []string `json:"owners,omitempty"`
+	Logs        []string `json:"logs,omitempty"`  // access logs
+	Certs       []string `json:"certs,omitempty"` // TLS certificate files
 }
 
 // siteFile is a config file of a web server and how it is enabled
@@ -185,6 +187,10 @@ func parseApacheFile(file siteFile) []*Site {
 			cur.Names = append(cur.Names, args...)
 		case name == "documentroot" && len(args) > 0:
 			cur.Root = filepath.Clean(args[0])
+		case (name == "customlog" || name == "transferlog") && len(args) > 0 && !strings.HasPrefix(args[0], "|"):
+			cur.Logs = appendUnique(cur.Logs, strings.ReplaceAll(args[0], "${APACHE_LOG_DIR}", "/var/log/apache2"))
+		case name == "sslcertificatefile" && len(args) > 0:
+			cur.Certs = appendUnique(cur.Certs, args[0])
 		case (name == "suexecusergroup" || name == "assignuserid") && len(args) > 0:
 			cur.User = args[0]
 		case name == "sethandler" || name == "proxypassmatch" || name == "proxypass":
@@ -319,6 +325,10 @@ func parseNginxFile(file siteFile) []*Site {
 						site.Names = append(site.Names, n.args...)
 					case n.name == "root" && len(n.args) > 0 && (depth == 0 || site.Root == ""):
 						site.Root = filepath.Clean(n.args[0])
+					case n.name == "access_log" && len(n.args) > 0 && n.args[0] != "off" && !strings.Contains(n.args[0], ":"):
+						site.Logs = appendUnique(site.Logs, n.args[0])
+					case n.name == "ssl_certificate" && len(n.args) > 0 && !strings.Contains(n.args[0], "$"):
+						site.Certs = appendUnique(site.Certs, n.args[0])
 					case n.name == "fastcgi_pass" && len(n.args) > 0:
 						site.Backends = appendUnique(site.Backends, strings.TrimPrefix(n.args[0], "unix:"))
 					}
@@ -385,6 +395,14 @@ func parseCaddyfile(path string, seen map[string]bool) []*Site {
 				// root [<matcher>] <path>
 				if len(fields) > 1 {
 					cur.Root = filepath.Clean(fields[len(fields)-1])
+				}
+			case "output":
+				if len(fields) > 2 && fields[1] == "file" {
+					cur.Logs = appendUnique(cur.Logs, fields[2])
+				}
+			case "tls":
+				if len(fields) > 2 && filepath.IsAbs(fields[1]) {
+					cur.Certs = appendUnique(cur.Certs, fields[1])
 				}
 			case "php_fastcgi", "reverse_proxy":
 				for _, arg := range fields[1:] {

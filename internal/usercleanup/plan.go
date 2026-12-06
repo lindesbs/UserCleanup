@@ -207,7 +207,19 @@ func buildDeletePlan(user *User, inv *Inventory, archivePath string, manifest *M
 	line("# Generated %s on %s.", time.Now().Format(time.RFC3339), hostname)
 	line("# usercleanup has not changed anything. Review every line, then run")
 	line("# the commands yourself as root.")
+	line("# Dry run: DRY_RUN=1 sh <file> runs the checks and only prints the changes.")
+	line("# FORCE=1 skips the checks marked \"skip with FORCE=1\".")
+	line("# Full log: sh -x <file> 2>&1 | tee remove-%s.log", user.Username)
 	line("set -eu")
+	line("target=%s", u)
+	line("if [ -n \"${DRY_RUN:-}\" ]; then")
+	line("\tfor cmd in %s; do", strings.Join(changingCommands, " "))
+	line("\t\teval \"$cmd() { echo \\\"+ $cmd \\$*\\\"; }\"")
+	line("\tdone")
+	line("\techo \"Dry run: commands that change something are only printed\" >&2")
+	line("fi")
+	line("logger -t usercleanup \"remove $target: started${DRY_RUN:+ (dry run)}\" 2>/dev/null || true")
+	line("trap 'logger -t usercleanup \"remove $target: exit status $?${DRY_RUN:+ (dry run)}\" 2>/dev/null || true' EXIT")
 	line("")
 
 	section("Verify the backup (%s)", filepath.Base(archivePath))
@@ -222,6 +234,41 @@ func buildDeletePlan(user *User, inv *Inventory, archivePath string, manifest *M
 	line("")
 
 	data := inv.For(user.Username)
+	home := filepath.Clean(user.HomeDir)
+	homeOK, homeReason := homeIsRemovable(user, inv.All)
+	homeOK = homeOK && exists(home)
+	// Directories rm -rf may remove: no mount point may be inside
+	var removeDirs []string
+	for _, dir := range append([]string{home}, data.Dirs...) {
+		if (dir != home || homeOK) && len(mountsUnder(inv.mounts, dir)) == 0 {
+			removeDirs = append(removeDirs, dir)
+		}
+	}
+
+	section("Checks before changing anything")
+	if len(inv.Panels) > 0 {
+		line("echo \"WARNING: %s manages this server; remove the user in the panel instead (skip with FORCE=1)\" >&2",
+			strings.Join(inv.Panels, ", "))
+		line("[ -n \"${FORCE:-}\" ] || exit 1")
+	}
+	line("if who | awk '{print $1}' | grep -qxF -- \"$target\"; then")
+	line("\techo \"$target is logged in, see who (skip with FORCE=1)\" >&2")
+	line("\t[ -n \"${FORCE:-}\" ] || exit 1")
+	line("fi")
+	if len(removeDirs) > 0 {
+		quoted := make([]string, len(removeDirs))
+		for i, dir := range removeDirs {
+			quoted[i] = shellQuote(dir)
+		}
+		dirs := strings.Join(quoted, " ")
+		line("# rm -rf stops halfway at immutable (chattr +i) or append-only (+a) files")
+		line("if { lsattr -d -- %s; lsattr -Ra -- %s; } 2>/dev/null |", dirs, dirs)
+		line("\tawk '$1 ~ /^[-a-zA-Z]+$/ && $1 ~ /[ia]/ && $NF !~ /\\/\\.\\.?$/ {print; f=1} END {exit !f}'; then")
+		line("\techo \"Immutable or append-only files above: chattr -i -a them first\" >&2")
+		line("\texit 1")
+		line("fi")
+	}
+	line("")
 
 	// A pool that stays because other sites use it still runs as this
 	// user; after userdel php-fpm would refuse to start, taking down all
@@ -343,6 +390,8 @@ func buildDeletePlan(user *User, inv *Inventory, archivePath string, manifest *M
 		line("")
 	}
 
+	accessPlan(section, line, user, data, inv)
+
 	section("Stop running processes of the user")
 	line("pkill -KILL -u %s || true", u)
 	line("")
@@ -355,15 +404,30 @@ func buildDeletePlan(user *User, inv *Inventory, archivePath string, manifest *M
 
 	section("Remove the account (passwd, shadow, group entries)")
 	line("userdel %s", u)
+	for _, group := range data.EmptyGroups {
+		line("#    Group %s now has no members; remove it if no files use it", group)
+		line("#    (find / -xdev -group %s): groupdel %s", shellQuote(group), shellQuote(group))
+	}
 	line("")
 
 	section("Remove the files of the user")
-	if !exists(user.HomeDir) {
+	snapshotPlan(line, user, inv.mounts, removeDirs)
+	rmDir := func(dir string) {
+		if points := mountsUnder(inv.mounts, dir); len(points) > 0 {
+			line("#    %s holds mount points (%s); unmount them first,", dir, strings.Join(points, ", "))
+			line("#    otherwise rm -rf deletes the data of the mounted file systems:")
+			line("# rm -rf --one-file-system -- %s", shellQuote(dir))
+			return
+		}
+		line("rm -rf --one-file-system -- %s", shellQuote(dir))
+	}
+	switch {
+	case !exists(user.HomeDir):
 		line("#    Home directory %s does not exist", user.HomeDir)
-	} else if ok, reason := homeIsRemovable(user, inv.All); ok {
-		line("rm -rf -- %s", shellQuote(filepath.Clean(user.HomeDir)))
-	} else {
-		line("#    Home directory is not removed automatically: %s", reason)
+	case homeOK:
+		rmDir(home)
+	default:
+		line("#    Home directory is not removed automatically: %s", homeReason)
 		line("# rm -rf -- %s", shellQuote(user.HomeDir))
 	}
 	if _, err := os.Stat(filepath.Join(mailDir, user.Username)); err == nil {
@@ -372,7 +436,13 @@ func buildDeletePlan(user *User, inv *Inventory, archivePath string, manifest *M
 	if len(data.Dirs) > 0 {
 		line("#    Directories outside the home owned by %s (webroots, logs):", user.Username)
 		for _, dir := range data.Dirs {
-			line("rm -rf -- %s", shellQuote(dir))
+			rmDir(dir)
+		}
+	}
+	if len(data.TmpFiles) > 0 {
+		line("#    Temporary files of %s:", user.Username)
+		for _, path := range data.TmpFiles {
+			line("rm -rf --one-file-system -- %s", shellQuote(path))
 		}
 	}
 	line("")
@@ -453,6 +523,75 @@ func mysqlPlan(line func(string, ...any), user *User, accounts, all []*MySQLAcco
 			line("# %s", drop)
 		default:
 			line("%s", drop)
+		}
+	}
+}
+
+// changingCommands are replaced by echo in a dry run of the generated script
+var changingCommands = []string{"rm", "systemctl", "loginctl", "pkill", "crontab", "userdel", "groupdel",
+	"setfacl", "setquota", "pdbedit", "mysql", "newaliases", "zfs", "btrfs"}
+
+// accessPlan writes the commands for access outside the account: SSH keys
+// in other accounts, ACL entries, Samba, basic auth logins and quotas.
+// They run before userdel, while the user name still resolves.
+func accessPlan(section func(string, ...any), line func(string, ...any), user *User, data UserData, inv *Inventory) {
+	quota := hasUserQuota(inv.mounts)
+	if len(data.SSHKeys) == 0 && len(data.ACLs) == 0 && !data.Samba && len(data.Htpasswd) == 0 && !quota {
+		return
+	}
+	u := shellQuote(user.Username)
+	section("Access of %s outside the account", user.Username)
+	if len(data.SSHKeys) > 0 {
+		line("#    SSH keys of %s also open other accounts; remove them there unless", user.Username)
+		line("#    someone else still uses the same key:")
+		for _, ref := range data.SSHKeys {
+			line("# %s line %d (%s): sed -i '\\#%s#d' %s", ref.File, ref.Line, ref.Account, ref.Key, shellQuote(ref.File))
+		}
+	}
+	for _, acl := range data.ACLs {
+		var entries []string
+		if acl.Access {
+			entries = append(entries, "u:"+user.Username)
+		}
+		if acl.Default {
+			entries = append(entries, "d:u:"+user.Username)
+		}
+		line("setfacl -x %s -- %s", shellQuote(strings.Join(entries, ",")), shellQuote(acl.Path))
+	}
+	if data.Samba {
+		line("pdbedit -x -u %s", u)
+	}
+	if len(data.Htpasswd) > 0 {
+		line("#    Basic auth logins named %s; check whether they belong to this user:", user.Username)
+		for _, ref := range data.Htpasswd {
+			line("# %s line %d: htpasswd -D %s %s", ref.File, ref.Line, shellQuote(ref.File), u)
+		}
+	}
+	if quota {
+		line("setquota -u %s 0 0 0 0 -a || true", u)
+	}
+	line("")
+}
+
+// snapshotPlan writes a snapshot command for each ZFS or btrfs file system
+// that holds a directory to remove; LVM needs a size and is left out
+func snapshotPlan(line func(string, ...any), user *User, mounts []mount, dirs []string) {
+	stamp := time.Now().Format("20060102-150405")
+	done := make(map[string]bool)
+	for _, dir := range dirs {
+		m, ok := mountOf(mounts, dir)
+		if !ok || done[m.Point] {
+			continue
+		}
+		done[m.Point] = true
+		name := "usercleanup-" + user.Username + "-" + stamp
+		switch m.FSType {
+		case "zfs":
+			line("#    Snapshot of %s before the removal (zfs destroy it when no longer needed):", m.Point)
+			line("zfs snapshot %s", shellQuote(m.Source+"@"+name))
+		case "btrfs":
+			line("#    Snapshot of %s before the removal (btrfs subvolume delete it later):", m.Point)
+			line("btrfs subvolume snapshot -r %s %s", shellQuote(m.Point), shellQuote(filepath.Join(m.Point, "."+name)))
 		}
 	}
 }

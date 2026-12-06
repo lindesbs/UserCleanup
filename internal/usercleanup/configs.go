@@ -1,6 +1,7 @@
 package usercleanup
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"io/fs"
@@ -9,6 +10,16 @@ import (
 	"regexp"
 	"sort"
 )
+
+// maxScannerTokenSize is the maximum line length handled by config scanners (1 MiB)
+const maxScannerTokenSize = 1 << 20
+
+// newLineScanner returns a bufio.Scanner configured for long config lines
+func newLineScanner(r io.Reader) *bufio.Scanner {
+	s := bufio.NewScanner(r)
+	s.Buffer(make([]byte, 0, 64*1024), maxScannerTokenSize)
+	return s
+}
 
 // maxConfigSize is the largest file in /etc that is searched for user references
 const maxConfigSize = 2 << 20
@@ -64,6 +75,14 @@ func readTextFile(path string) []byte {
 	return content
 }
 
+// skipEtcDirs are directories under /etc that contain only certificates,
+// binary caches or VCS metadata and never user configuration references.
+var skipEtcDirs = map[string]bool{
+	"ssl/certs":       true,
+	"ca-certificates": true,
+	"terminfo":        true,
+}
+
 // findUserConfigs finds configuration files in /etc that reference a user
 // by name or home directory. This is a text search, so results are hints
 // and must be reviewed before anything is removed.
@@ -75,10 +94,24 @@ func findUserConfigs(users map[string]*User) error {
 	}
 
 	err := filepath.WalkDir(etcDir, func(path string, d fs.DirEntry, err error) error {
-		// Skip unreadable entries, account databases and symlinks: links
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			if rel, relErr := filepath.Rel(etcDir, path); relErr == nil {
+				if skipEtcDirs[filepath.ToSlash(rel)] {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		// Skip account databases and symlinks: links
 		// like sites-enabled/* or *.wants/* point to files found anyway,
 		// /etc/mtab points into /proc
-		if err != nil || d.IsDir() || d.Type()&fs.ModeSymlink != 0 || isAccountFile(path) {
+		if d.Type()&fs.ModeSymlink != 0 || isAccountFile(path) {
 			return nil
 		}
 

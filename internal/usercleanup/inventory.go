@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -20,7 +21,15 @@ type Inventory struct {
 	Refs      []*Reference      `json:"references"`
 	MySQL     []*MySQLAccount   `json:"mysql"`
 	Findings  []Finding         `json:"findings"`
-	refFiles  map[string]*refFile
+	// Panels are hosting panels that manage this server
+	Panels   []string `json:"panels,omitempty"`
+	refFiles map[string]*refFile
+	mounts   []mount
+	acls     map[string][]ACLEntry
+	tmpFiles map[uint32][]string
+	samba    map[string]bool
+	htpasswd map[string][]HtpasswdRef
+	keyFiles map[string]string // authorized_keys file -> account, read on first use
 	// fileOwners maps each parsed config file to the owners of its blocks;
 	// "" stands for a block without a known owner
 	fileOwners map[string]map[string]bool
@@ -49,6 +58,20 @@ type UserData struct {
 	// Dirs are directories outside the home that are owned by the user,
 	// such as webroots below /var/www or log directories
 	Dirs []string `json:"dirs"`
+	// Mounts are mount points in the home or in Dirs; rm -rf would
+	// delete the data of the mounted file system
+	Mounts []string `json:"mounts,omitempty"`
+	// SSHKeys are keys of the user that also open other accounts
+	SSHKeys []KeyRef `json:"ssh_keys,omitempty"`
+	// ACLs are files outside the user's directories with ACL entries for it
+	ACLs []ACLEntry `json:"acls,omitempty"`
+	// EmptyGroups are groups that only the user is in; userdel keeps them
+	EmptyGroups []string `json:"empty_groups,omitempty"`
+	Samba       bool     `json:"samba"`
+	// Htpasswd are basic auth logins with the user's name in files used by sites
+	Htpasswd []HtpasswdRef `json:"htpasswd,omitempty"`
+	// TmpFiles are files and directories in /tmp, /var/tmp and /dev/shm
+	TmpFiles []string `json:"tmp_files,omitempty"`
 }
 
 // isUnder reports whether path is dir or below it. "/" and empty
@@ -93,9 +116,15 @@ func collectInventory(all map[string]*User) *Inventory {
 		Logrotate:  collectLogrotate(),
 		Units:      collectUnits(),
 		MySQL:      collectMySQL(all),
+		Panels:     detectPanels(),
 		fileOwners: make(map[string]map[string]bool),
 		refFiles:   make(map[string]*refFile),
+		mounts:     readMounts(),
+		acls:       collectACLs(),
+		tmpFiles:   collectTmpFiles(),
+		samba:      collectSamba(),
 	}
+	inv.htpasswd = collectHtpasswd(inv.Sites)
 	for _, rf := range collectReferences() {
 		for _, ref := range rf.refs {
 			inv.refFiles[ref.File] = rf
@@ -284,11 +313,32 @@ func (inv *Inventory) For(username string) UserData {
 			data.MySQL = append(data.MySQL, acct)
 		}
 	}
-	if user := inv.All[username]; user != nil {
-		data.UserUnits = userUnits(user)
-	}
 	data.Linger = exists(filepath.Join(lingerDir, username))
 	data.Dirs = inv.ownedDirs(username, data)
+	data.Samba = inv.samba[username]
+	data.Htpasswd = inv.htpasswd[username]
+	user := inv.All[username]
+	if user == nil {
+		return data
+	}
+	data.UserUnits = userUnits(user)
+	for _, dir := range append([]string{user.HomeDir}, data.Dirs...) {
+		if dir != "" && dir != "/" {
+			for _, point := range mountsUnder(inv.mounts, dir) {
+				data.Mounts = appendUnique(data.Mounts, point)
+			}
+		}
+	}
+	data.SSHKeys = inv.sshKeyRefs(user)
+	for _, entry := range inv.acls[username] {
+		if !isUnder(entry.Path, user.HomeDir) && !underAny(entry.Path, data.Dirs) {
+			data.ACLs = append(data.ACLs, entry)
+		}
+	}
+	if isProtected(user) == "" {
+		data.TmpFiles = inv.tmpFiles[uint32(user.UID)]
+		data.EmptyGroups = emptyGroups(user, inv.All)
+	}
 	return data
 }
 
@@ -442,6 +492,16 @@ func (inv *Inventory) dedicated(file, username string) bool {
 	return len(owners) == 1 && owners[username]
 }
 
+// underAny reports whether path is one of dirs or below one of them
+func underAny(path string, dirs []string) bool {
+	for _, dir := range dirs {
+		if isUnder(path, dir) {
+			return true
+		}
+	}
+	return false
+}
+
 func contains(list []string, value string) bool {
 	for _, v := range list {
 		if v == value {
@@ -580,6 +640,19 @@ func (inv *Inventory) findOrphans() {
 		}
 		if info, err := os.Stat(acct.File); err == nil && info.Mode().Perm()&0004 != 0 {
 			add("mysql_cnf_readable", acct.File, 0, "readable by everyone, it holds the MySQL password of %s", acct.Owner)
+		}
+	}
+
+	for name, entries := range inv.acls {
+		if _, err := strconv.Atoi(name); err == nil {
+			for _, entry := range entries {
+				add("acl_user_missing", entry.Path, 0, "ACL entry for UID %s without an account (a new user with that UID would inherit it)", name)
+			}
+		}
+	}
+	for name := range inv.samba {
+		if inv.All[name] == nil {
+			add("samba_user_missing", "pdbedit", 0, "Samba user %s has no account", name)
 		}
 	}
 

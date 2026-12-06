@@ -1,7 +1,6 @@
 package usercleanup
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,7 +49,7 @@ func readPasswdFile(includeSystem bool) (map[string]*User, error) {
 	defer file.Close()
 
 	users := make(map[string]*User)
-	scanner := bufio.NewScanner(file)
+	scanner := newLineScanner(file)
 	for scanner.Scan() {
 		parts := strings.Split(scanner.Text(), ":")
 		if len(parts) < 7 {

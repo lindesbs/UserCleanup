@@ -24,7 +24,8 @@ var listAreas = map[string]string{
 	"aliases":   "mail aliases",
 	"logrotate": "logrotate entries",
 	"mysql":     "MySQL databases and tables of the login in ~/.my.cnf",
-	"dirs":      "directories outside the home",
+	"dirs":      "directories outside the home, mount points and temporary files",
+	"access":    "SSH keys in other accounts, ACL entries, groups, Samba and basic auth logins",
 	"files":     "other files in /etc that mention the user",
 	"unowned":   "sites without a known owner",
 	"findings":  "orphaned or broken entries",
@@ -120,7 +121,10 @@ func (f listFilter) apply(data UserData) UserData {
 		out.Logrotate = data.Logrotate
 	}
 	if f.has("dirs") {
-		out.Dirs = data.Dirs
+		out.Dirs, out.Mounts, out.TmpFiles = data.Dirs, data.Mounts, data.TmpFiles
+	}
+	if f.has("access") {
+		out.SSHKeys, out.ACLs, out.EmptyGroups, out.Samba, out.Htpasswd = data.SSHKeys, data.ACLs, data.EmptyGroups, data.Samba, data.Htpasswd
 	}
 	if f.has("mysql") {
 		out.MySQL = data.MySQL
@@ -154,6 +158,8 @@ func (f listFilter) shows(user *User, data UserData) bool {
 	return len(d.Sites) > 0 || len(d.Pools) > 0 || len(d.Units) > 0 ||
 		len(d.UserUnits) > 0 || d.Linger || len(d.Refs) > 0 ||
 		len(d.Logrotate) > 0 || len(d.Dirs) > 0 || len(d.MySQL) > 0 ||
+		len(d.Mounts) > 0 || len(d.TmpFiles) > 0 || len(d.SSHKeys) > 0 || len(d.ACLs) > 0 ||
+		len(d.EmptyGroups) > 0 || d.Samba || len(d.Htpasswd) > 0 ||
 		(f.crontab() && exists(filepath.Join(cronDir, user.Username))) ||
 		(f.has("files") && len(otherConfigs(user, data)) > 0)
 }

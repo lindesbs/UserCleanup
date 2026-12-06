@@ -30,6 +30,16 @@ func setupFS(t *testing.T) string {
 	passwdFile = filepath.Join(etcDir, "passwd")
 	accountFiles = []string{passwdFile, filepath.Join(etcDir, "shadow"), filepath.Join(etcDir, "group")}
 	requireRoot = false
+	oldMounts, oldKeys, oldACL, oldTmp, oldPanels := mountInfoFile, sshKeysDir, aclDirs, tmpDirs, panelMarkers
+	oldBins := []string{getfaclBin, pdbeditBin, getentBin}
+	t.Cleanup(func() {
+		mountInfoFile, sshKeysDir, aclDirs, tmpDirs, panelMarkers = oldMounts, oldKeys, oldACL, oldTmp, oldPanels
+		getfaclBin, pdbeditBin, getentBin = oldBins[0], oldBins[1], oldBins[2]
+	})
+	mountInfoFile = filepath.Join(root, "mountinfo")
+	sshKeysDir = filepath.Join(etcDir, "ssh/authorized_keys")
+	aclDirs, tmpDirs, panelMarkers = nil, []string{filepath.Join(root, "tmp")}, map[string]string{}
+	getfaclBin, pdbeditBin, getentBin = "usercleanup-test-none", "usercleanup-test-none", "usercleanup-test-none"
 
 	write(t, passwdFile, "root:x:0:0:root:/root:/bin/bash\n"+
 		"www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n"+
@@ -201,7 +211,7 @@ func TestBackupAndPlan(t *testing.T) {
 			t.Errorf("plan misses %q:\n%s", want, script)
 		}
 	}
-	if strings.Contains(script, "userdel -r") || strings.Contains(script, "\nrm -rf -- '"+home) {
+	if strings.Contains(script, "userdel -r") || strings.Contains(script, "\nrm -rf --one-file-system -- '"+home) {
 		t.Errorf("plan must not remove a shared home:\n%s", script)
 	}
 }
@@ -217,7 +227,7 @@ func TestPlanRemovesOwnHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(script, "\nrm -rf -- '"+filepath.Join(homeDir, "webmaster")+"'\n") {
+	if !strings.Contains(script, "\nrm -rf --one-file-system -- '"+filepath.Join(homeDir, "webmaster")+"'\n") {
 		t.Errorf("plan should remove own home:\n%s", script)
 	}
 	if _, err := buildDeletePlan(user, collectInventory(users), "/x.tar.gz", &Manifest{Username: "web"}); err == nil {

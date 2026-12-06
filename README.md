@@ -17,6 +17,12 @@ itself: the administrator reviews and runs the generated commands.
 - Back up a user into a checksummed `tar.gz` with a JSON manifest (plus a
   `mysqldump` if the user has a MySQL login)
 - Generate a reviewable shell script that removes a user and their entries
+- Find access that outlives the account: SSH keys in other accounts
+  `authorized_keys`, ACL entries, Samba and basic auth logins, groups only
+  the user is in, temporary files, mount points in the home
+- `check` for monitoring (exit status 1 if there are findings), `activity`
+  to see whether sites are still used (DNS, access log, certificate) and
+  `report` for a Markdown record of a removal
 - JSON output and filtering by area (`list --only`)
 - Interactive terminal interface (`usercleanup tui`)
 
@@ -95,8 +101,22 @@ usercleanup backup <username> --dry-run   # only show what would be saved
 # Print the commands to remove a user. Requires a backup (the newest one is
 # used unless --backup is given). System and service users are refused.
 usercleanup plan <username>
-usercleanup plan <username> -o remove-<username>.sh   # write to a new file (never overwrites)
+usercleanup plan <username> -o remove-<username>.sh   # write to a file (never overwrites)
+DRY_RUN=1 sh remove-<username>.sh                       # only print the changes
 sh remove-<username>.sh                                 # after reviewing it
+
+# Exit status 1 if there are orphaned or broken entries (cron, monitoring)
+usercleanup check
+usercleanup check --json
+
+# Are the sites still used? DNS of the names (points here or elsewhere),
+# last write of the access log, expiry of the TLS certificate
+usercleanup activity
+usercleanup activity <username>
+
+# Markdown report: account, everything that belongs to it, backup with
+# checksums and the generated commands (record for customers or GDPR)
+usercleanup report <username> -o report-<username>.md
 
 # Interactive interface: browse users and their areas (tabs: sites, PHP,
 # MySQL, systemd/cron, /etc, logrotate, dirs), see the findings (f), create
@@ -132,6 +152,20 @@ tar -xzpf /var/backups/usercleanup/<user>-<time>.tar.gz -C /
 | limits | `/etc/security/limits.conf`, `limits.d` | domain column |
 | mail | `/etc/aliases` | alias name and local targets |
 | MySQL/MariaDB | `~/.my.cnf` (`[client]`, `[mysql]`) | the login in the user's home; databases and tables it can see (`information_schema`) |
+| SSH keys | `~/.ssh/*.pub` and `authorized_keys` of the user, `authorized_keys` of all other accounts, `/etc/ssh/authorized_keys/*` | the same key in another account |
+| ACLs | `getfacl -R` over `/var/www` and `/srv` | `user:<name>` entries (numeric ones of deleted users are findings) |
+| Groups | `/etc/group` | groups with no other member or primary user, not named after the user |
+| Samba | `pdbedit -L` | user name |
+| Basic auth | files of `AuthUserFile` / `auth_basic_user_file` in site configs | login with the user's name |
+| Temporary files | `/tmp`, `/var/tmp`, `/dev/shm` | owner UID |
+| Mounts | `/proc/self/mountinfo` | mount points in the home or the user's directories |
+
+FTP logins (vsftpd `user_list`, pure-ftpd and proftpd password files) are
+found by the text search in `/etc`. If `list` cannot find a user but
+`getent passwd` can, it comes from LDAP, SSSD, NIS or winbind and has to be
+removed there. If a hosting panel (Plesk, ISPConfig, Froxlor, cPanel, ...)
+is installed, `list` warns and the generated commands stop unless
+`FORCE=1` is set, because the panel should remove its users itself.
 
 MySQL: usercleanup reads host, port, socket, user and password from
 `~/.my.cnf` and runs the `mysql` client (or `mariadb`) with a temporary
@@ -162,7 +196,14 @@ with that name would inherit them), lingering for missing users,
 
 ### The generated commands
 
+The script logs start and exit status to syslog (`logger -t usercleanup`).
+`DRY_RUN=1 sh <file>` runs the checks and prints the commands that would
+change something; `FORCE=1` skips the checks that can be skipped.
+
 1. Verify the backup checksum.
+   Checks: a hosting panel or a login of the user (`who`) stop the script
+   unless `FORCE=1`; immutable or append-only files (`lsattr`) in the
+   directories to remove always stop it.
 2. Per service (web servers first, then PHP-FPM, then logrotate): remove
    config files that only contain blocks of this user (plus the
    sites-enabled link), then run the config test and reload. Blocks in
@@ -178,12 +219,19 @@ with that name would inherit them), lingering for missing users,
    access (`mysql -e ...`, with `-h`/`-P` or `-S` from `~/.my.cnf`).
    Databases that are shared, not in the backup, or seen by a login with
    privileges on all databases are only listed as comments.
-5. Stop and remove the user's systemd units and timers (overrides of vendor
+5. Access outside the account, before `userdel` while the name still
+   resolves: SSH keys in other accounts (commented `sed` commands),
+   `setfacl -x`, `pdbedit -x`, basic auth logins (commented `htpasswd -D`),
+   `setquota` to zero if user quotas are enabled.
+6. Stop and remove the user's systemd units and timers (overrides of vendor
    units and root services using the user's files only as comments),
    disable lingering, stop the user's processes,
    remove the crontab, `userdel`, remove the home directory only if it is
    exactly `/home/<user>` and not shared with another user, and remove the
-   directories outside the home owned by the user.
+   directories outside the home owned by the user and its temporary files,
+   all with `rm -rf --one-file-system`. A directory with a mount point in
+   it is only listed as a comment. On ZFS and btrfs a snapshot is taken
+   first. Groups that are empty afterwards are listed for `groupdel`.
 
 ## Development
 

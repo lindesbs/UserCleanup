@@ -1,7 +1,6 @@
 package usercleanup
 
 import (
-	"bufio"
 	"os"
 	"path/filepath"
 	"sort"
@@ -69,7 +68,7 @@ func parseUnit(file, name string) *Unit {
 
 	unit := &Unit{Name: name, File: file}
 	section := ""
-	scanner := bufio.NewScanner(f)
+	scanner := newLineScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if strings.HasPrefix(line, "[") {

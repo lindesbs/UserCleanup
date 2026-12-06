@@ -1,7 +1,6 @@
 package usercleanup
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -134,7 +133,7 @@ func parseMyCnf(path string) (*MySQLAccount, error) {
 	}
 	acct := &MySQLAccount{File: path}
 	group := ""
-	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner := newLineScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || line[0] == '#' || line[0] == ';' || line[0] == '!' {

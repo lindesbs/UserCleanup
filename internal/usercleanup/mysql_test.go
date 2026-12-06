@@ -247,7 +247,7 @@ func TestMySQLBackupAndPlan(t *testing.T) {
 			t.Errorf("plan misses %q:\n%s", want, script)
 		}
 	}
-	if strings.Index(script, "DROP USER") > strings.Index(script, "userdel") {
+	if strings.Index(script, "DROP USER") > strings.Index(script, "\nuserdel ") {
 		t.Error("MySQL commands must come before userdel")
 	}
 

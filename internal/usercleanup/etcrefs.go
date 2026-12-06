@@ -1,7 +1,6 @@
 package usercleanup
 
 import (
-	"bufio"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -75,7 +74,7 @@ func logicalLines(file string, keepComment func(string) bool) (lines []string, n
 
 	var cur strings.Builder
 	start := 0
-	scanner := bufio.NewScanner(f)
+	scanner := newLineScanner(f)
 	for lineNo := 1; scanner.Scan(); lineNo++ {
 		text := strings.TrimSpace(scanner.Text())
 		if cur.Len() == 0 {

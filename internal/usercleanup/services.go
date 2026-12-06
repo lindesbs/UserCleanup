@@ -1,7 +1,6 @@
 package usercleanup
 
 import (
-	"bufio"
 	"os"
 	"path/filepath"
 	"sort"
@@ -83,7 +82,7 @@ func parsePoolFile(file string) []*Pool {
 		cur = nil
 	}
 
-	scanner := bufio.NewScanner(f)
+	scanner := newLineScanner(f)
 	for lineNo := 1; scanner.Scan(); lineNo++ {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
@@ -160,14 +159,15 @@ func parseLogrotateFile(file string) []*LogrotateEntry {
 	pendingLine := 0
 	inScript := false
 
-	scanner := bufio.NewScanner(f)
+	scanner := newLineScanner(f)
 	for lineNo := 1; scanner.Scan(); lineNo++ {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if inScript {
-			inScript = strings.Fields(line)[0] != "endscript"
+			fields := strings.Fields(line)
+			inScript = len(fields) == 0 || fields[0] != "endscript"
 			continue
 		}
 
